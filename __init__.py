@@ -11,19 +11,16 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 
-bl_info = {
-    "name": "Semsearch",
-    "author": "Shriyansh Agrawal",
-    "description": "",
-    "blender": (2, 80, 0),
-    "version": (0, 0, 1),
-    "location": "",
-    "warning": "",
-    "category": "Generic",
-}
+from . import operators, panel, properties
+
+_modules = (properties, operators, panel)
 
 
-def register(): ...
+def register():
+    for module in _modules:
+        module.register()
 
 
-def unregister(): ...
+def unregister():
+    for module in reversed(_modules):
+        module.unregister()

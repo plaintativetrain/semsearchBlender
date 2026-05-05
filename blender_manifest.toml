@@ -5,7 +5,7 @@ schema_version = "1.0.0"
 id = "semsearch"
 version = "1.0.0"
 name = "Semsearch"
-tagline = "This is another extension"
+tagline = "Semantic search for marked assets in the Asset Browser"
 maintainer = "Shriyansh Agrawal"
 # Supported types: "add-on", "theme"
 type = "add-on"
@@ -15,7 +15,7 @@ type = "add-on"
 
 # Optional list defined by Blender and server, see:
 # https://docs.blender.org/manual/en/dev/advanced/extensions/tags.html
-tags = ["Animation", "Sequencer"]
+tags = ["Pipeline"]
 
 blender_version_min = "4.2.0"
 # # Optional: Blender version that the extension does not support, earlier versions are supported.
@@ -62,6 +62,9 @@ license = [
 # network = "Need to sync motion-capture data to server"
 # files = "Import/export FBX from/to disk"
 # clipboard = "Copy and paste bone transforms"
+
+[permissions]
+files = "Read .blend files from configured asset libraries to build the search index"
 
 # Optional: build settings.
 # https://docs.blender.org/manual/en/dev/advanced/extensions/command_line_arguments.html#command-line-args-extension-build
