@@ -1,2 +1,5 @@
 # Ignore the PRD file
 semantic_asset_search_PRD.md
+plan-the-implementation-for-optimized-treasure.
+__pycache__
+.claude 

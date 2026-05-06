@@ -7,11 +7,11 @@ from bpy.props import (
 )
 from bpy.types import PropertyGroup
 
-from . import stub_index
+from . import index_runner
 
 
 def _on_query_update(self, context):
-    results_data = stub_index.search(self.query, limit=20)
+    results_data = index_runner.search_substring(self.query, limit=20)
     self.results.clear()
     for entry in results_data:
         item = self.results.add()
@@ -22,6 +22,7 @@ def _on_query_update(self, context):
         item.description = entry.get("description", "")
         item.tags = entry.get("tags", "")
         item.catalog_path = entry.get("catalog_path", "")
+        item.preview_hash = entry.get("preview_hash", "")
         item.is_expanded = False
 
 
@@ -33,6 +34,7 @@ class SemsearchResultItem(PropertyGroup):
     description: StringProperty()
     tags: StringProperty()
     catalog_path: StringProperty()
+    preview_hash: StringProperty()
     is_expanded: BoolProperty(default=False)
 
 
@@ -41,6 +43,7 @@ class SemsearchState(PropertyGroup):
     is_indexing: BoolProperty(default=False)
     progress_current: IntProperty(default=0)
     progress_total: IntProperty(default=0)
+    last_run_summary: StringProperty(default="")
     query: StringProperty(
         name="Search",
         description="Type a query to search indexed assets",

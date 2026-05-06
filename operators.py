@@ -1,8 +1,10 @@
+import os
+
 import bpy
 from bpy.props import IntProperty
 from bpy.types import Operator
 
-from . import stub_index
+from . import index_runner, storage
 
 
 def _is_asset_browser(context) -> bool:
@@ -17,66 +19,58 @@ def _redraw_panels(context):
         context.area.tag_redraw()
 
 
+def _any_index_present() -> bool:
+    for lib in bpy.context.preferences.filepaths.asset_libraries:
+        root = bpy.path.abspath(lib.path) if lib.path else ""
+        if root and os.path.isfile(storage.assets_path(root)):
+            return True
+    return False
+
+
+def _on_run_complete(run):
+    """Module-level callback. Called from the index_runner timer with no
+    operator context — restricted to mutating WindowManager state and tagging
+    redraws."""
+    wm = bpy.context.window_manager
+    if wm is None:
+        return
+    state = wm.semsearch
+    state.is_indexing = False
+    state.index_built = _any_index_present()
+    state.last_run_summary = run.summary or ""
+
+
 class SEMSEARCH_OT_build_index(Operator):
     bl_idname = "semsearch.build_index"
     bl_label = "Build Search Index"
     bl_description = "Scan all configured asset libraries and build the search index"
-
-    _timer = None
-    _generator = None
 
     def invoke(self, context, event):
         state = context.window_manager.semsearch
         if state.is_indexing:
             return {"CANCELLED"}
 
-        stub_index.clear()
         state.results.clear()
-        state.index_built = False
         state.is_indexing = True
+        state.index_built = False
         state.progress_current = 0
         state.progress_total = 0
+        state.last_run_summary = ""
 
-        self._generator = stub_index.scan_libraries()
-        wm = context.window_manager
-        self._timer = wm.event_timer_add(0.1, window=context.window)
-        wm.modal_handler_add(self)
+        run = index_runner.start(on_complete=_on_run_complete)
+        if run is None:
+            state.is_indexing = False
+            self.report({"WARNING"}, "Indexing already in progress")
+            return {"CANCELLED"}
+
+        if run.finished:
+            # Nothing to do — manifests already up to date.
+            state.is_indexing = False
+            state.index_built = _any_index_present()
+            state.last_run_summary = run.summary or "no changes"
+
         _redraw_panels(context)
-        return {"RUNNING_MODAL"}
-
-    def modal(self, context, event):
-        state = context.window_manager.semsearch
-
-        if event.type == "ESC":
-            return self._finish(context, cancelled=True)
-
-        if event.type != "TIMER":
-            return {"PASS_THROUGH"}
-
-        try:
-            done, total = next(self._generator)
-            state.progress_current = done
-            state.progress_total = total
-            _redraw_panels(context)
-            return {"RUNNING_MODAL"}
-        except StopIteration:
-            return self._finish(context, cancelled=False)
-
-    def _finish(self, context, cancelled: bool):
-        state = context.window_manager.semsearch
-        wm = context.window_manager
-        if self._timer is not None:
-            wm.event_timer_remove(self._timer)
-            self._timer = None
-        self._generator = None
-        state.is_indexing = False
-        if cancelled:
-            stub_index.clear()
-            state.index_built = False
-        else:
-            state.index_built = True
-        _redraw_panels(context)
-        return {"CANCELLED"} if cancelled else {"FINISHED"}
+        return {"FINISHED"}
 
 
 class SEMSEARCH_OT_cancel_index(Operator):
@@ -85,10 +79,7 @@ class SEMSEARCH_OT_cancel_index(Operator):
     bl_description = "Cancel the running index build"
 
     def execute(self, context):
-        state = context.window_manager.semsearch
-        state.is_indexing = False
-        stub_index.clear()
-        state.index_built = False
+        index_runner.cancel()
         _redraw_panels(context)
         return {"FINISHED"}
 
@@ -96,14 +87,31 @@ class SEMSEARCH_OT_cancel_index(Operator):
 class SEMSEARCH_OT_reindex(Operator):
     bl_idname = "semsearch.reindex"
     bl_label = "Re-Index"
-    bl_description = "Rebuild the search index from scratch"
+    bl_description = "Rescan changed files and update the search index"
 
     def invoke(self, context, event):
         state = context.window_manager.semsearch
         state.query = ""
         state.results.clear()
-        state.index_built = False
         return bpy.ops.semsearch.build_index("INVOKE_DEFAULT")
+
+
+class SEMSEARCH_OT_progress_tick(Operator):
+    """No-op — kept as an internal handle if the panel needs to invoke a
+    redraw via an operator path. The real progress polling lives in
+    index_runner._tick (a bpy.app.timers callback)."""
+
+    bl_idname = "semsearch.progress_tick"
+    bl_label = "Progress Tick"
+    bl_options = {"INTERNAL"}
+
+    def execute(self, context):
+        done, total = index_runner.total_progress()
+        state = context.window_manager.semsearch
+        state.progress_current = done
+        state.progress_total = total
+        _redraw_panels(context)
+        return {"FINISHED"}
 
 
 class SEMSEARCH_OT_toggle_card(Operator):
@@ -175,6 +183,7 @@ classes = (
     SEMSEARCH_OT_build_index,
     SEMSEARCH_OT_cancel_index,
     SEMSEARCH_OT_reindex,
+    SEMSEARCH_OT_progress_tick,
     SEMSEARCH_OT_toggle_card,
     SEMSEARCH_OT_reveal,
 )
