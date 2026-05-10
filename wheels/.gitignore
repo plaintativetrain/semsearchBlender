@@ -1,0 +1,4 @@
+# Wheels are downloaded fresh per dev setup — see tools/fetch_wheels.py.
+# Keep the directory in version control so the manifest path stays valid,
+# but don't commit the binary wheels themselves.
+*.whl

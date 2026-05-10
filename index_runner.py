@@ -20,7 +20,17 @@ from typing import Dict, List, Optional, Tuple
 
 import bpy
 
-from . import catalogs, storage
+from . import catalogs, models, preferences, storage
+
+
+def _current_model_id() -> str:
+    """Embedding-model id stamped into manifests. Toggling captioning
+    changes the resulting synthetic doc — and therefore the resulting
+    vector — so we encode the flag in the id, which forces an automatic
+    re-index when the user toggles the preference."""
+    if preferences.is_captioning_enabled():
+        return f"{models.MODEL_ID}+{models.VISION_MODEL_ID}"
+    return models.MODEL_ID
 
 ADDON_DIR = Path(__file__).resolve().parent
 WORKER_SCRIPT = ADDON_DIR / "worker_main.py"
@@ -72,6 +82,15 @@ def plan_libraries() -> List[LibraryPlan]:
         manifest = storage.read_manifest(root)
         prior_mtimes = manifest.file_mtimes if manifest else {}
 
+        # If the manifest was produced by a different embedding model
+        # (e.g. Phase 1 stub vectors, or captioning toggled on/off since
+        # the last build), every file must be re-embedded — old vectors are
+        # not comparable to query vectors from the current model.
+        # We force re-processing by clearing the prior-mtime baseline.
+        model_changed = bool(manifest) and manifest.embedding_model != _current_model_id()
+        if model_changed:
+            prior_mtimes = {}
+
         on_disk = _walk_blend_files(root)
         on_disk_set = set(on_disk)
 
@@ -89,6 +108,10 @@ def plan_libraries() -> List[LibraryPlan]:
                 unchanged.append(blend)
 
         deleted = [path for path in prior_mtimes.keys() if path not in on_disk_set]
+        # If the embedding model changed, blow away every existing row so
+        # rowid alignment with the new vector matrix stays clean.
+        if model_changed and manifest is not None:
+            deleted = list({*deleted, *manifest.file_mtimes.keys()})
 
         plans.append(
             LibraryPlan(
@@ -186,6 +209,7 @@ def _spawn_workers_for_library(plan: LibraryPlan, run: IndexRun, worker_id_start
             "catalog_map": plan.catalog_map,
             "previews_dir": storage.previews_dir(plan.root),
             "blend_paths": batch,
+            "enable_captioning": preferences.is_captioning_enabled(),
         }
         batch_fd, batch_path = tempfile.mkstemp(
             prefix=f"semsearch_batch_{worker_id}_", suffix=".json"
@@ -194,7 +218,10 @@ def _spawn_workers_for_library(plan: LibraryPlan, run: IndexRun, worker_id_start
             json.dump(manifest_data, fh)
 
         log_path = os.path.join(storage.shards_dir(plan.root), f"worker_{worker_id}.log")
-        log_fh = open(log_path, "w", encoding="utf-8")
+        # buffering=1 + the worker's own line-buffered stdout means partial
+        # output survives a hard crash. Without this we've seen workers die
+        # silently with truly empty log files.
+        log_fh = open(log_path, "w", encoding="utf-8", buffering=1)
 
         cmd = [
             sys.argv[0] if sys.argv and sys.argv[0] else bpy.app.binary_path,
@@ -208,6 +235,30 @@ def _spawn_workers_for_library(plan: LibraryPlan, run: IndexRun, worker_id_start
         # `bpy.app.binary_path` is the canonical Blender executable in 4.2+.
         if cmd[0] != bpy.app.binary_path and bpy.app.binary_path:
             cmd[0] = bpy.app.binary_path
+
+        # Snapshot the exact spawn we asked for, so the user can attach this
+        # along with the diagnostic log when a worker silently disappears.
+        spawn_record_path = os.path.join(
+            storage.shards_dir(plan.root), f"worker_{worker_id}.spawn.json"
+        )
+        try:
+            with open(spawn_record_path, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "worker_id": worker_id,
+                        "library_root": plan.root,
+                        "library_name": plan.name,
+                        "blend_paths": batch,
+                        "enable_captioning": preferences.is_captioning_enabled(),
+                        "cmd": cmd,
+                        "binary_path": bpy.app.binary_path,
+                        "spawn_at": time.time(),
+                    },
+                    fh,
+                    indent=2,
+                )
+        except OSError:
+            pass
 
         proc = subprocess.Popen(
             cmd,
@@ -313,9 +364,11 @@ def _merge_and_finalize(run: IndexRun) -> str:
         sqlite_paths: List[str] = []
         npy_paths: List[str] = []
         successful_blend_paths: List[str] = []
+        failed_worker_ids: List[int] = []
 
         for w in workers:
             if w.process.returncode != 0 or w.state == "error":
+                failed_worker_ids.append(w.worker_id)
                 continue
             sp = os.path.join(storage.shards_dir(root), f"shard_{w.worker_id}.sqlite")
             np_ = os.path.join(storage.shards_dir(root), f"shard_{w.worker_id}.npy")
@@ -323,6 +376,27 @@ def _merge_and_finalize(run: IndexRun) -> str:
             if ok:
                 sqlite_paths.append(sp)
                 npy_paths.append(np_)
+            else:
+                failed_worker_ids.append(w.worker_id)
+
+        expected_worker_count = len([w for w in workers if w.files_total > 0])
+        all_failed = expected_worker_count > 0 and not sqlite_paths
+
+        # If every worker failed, refuse to overwrite the old index. We've
+        # been bitten by "captioning toggled on, all workers crashed
+        # silently, merge then deleted every prior row because plan.deleted
+        # = all-prior-paths when model_changed." Preserve old data and tell
+        # the user which file to send back.
+        if all_failed:
+            shard_dir = storage.shards_dir(root)
+            summary_parts.append(
+                f"{plan.name}: ALL {expected_worker_count} workers failed — "
+                f"old index preserved. See {shard_dir}/run_summary.json"
+            )
+            # Don't touch manifest/sqlite/npy; keep them as-is. But do clean
+            # up the transient shard files so the next run starts fresh.
+            storage.cleanup_shards(root)
+            continue
 
         # We considered only blend files that successful workers covered for mtime updates.
         successful_blend_paths = _shard_blend_paths_from_workers(workers, root)
@@ -351,17 +425,77 @@ def _merge_and_finalize(run: IndexRun) -> str:
             library_name=plan.name,
             library_root=root,
             index_version=storage.INDEX_VERSION,
-            embedding_model="phase1-stub-deterministic",
+            embedding_model=_current_model_id(),
             file_mtimes=new_mtimes,
             updated_at=time.time(),
         )
         storage.write_manifest(root, manifest)
         storage.cleanup_shards(root)
+
+        suffix = ""
+        if failed_worker_ids:
+            suffix = f" (workers {failed_worker_ids} failed; check diag logs)"
         summary_parts.append(
-            f"{plan.name}: +{rows_added} -{rows_deleted}"
+            f"{plan.name}: +{rows_added} -{rows_deleted}{suffix}"
         )
 
     return "; ".join(summary_parts) if summary_parts else "no changes"
+
+
+def _write_run_summary(run: IndexRun) -> None:
+    """Drop a `<library_root>/_semindex/shards/run_summary.json` recording
+    each worker's outcome: PID, exit code, last-known state, log file size,
+    diag-log file size, last 20 lines of the diag log. Designed so the user
+    can attach this single artifact when something silently fails."""
+    by_root: Dict[str, List[WorkerHandle]] = {}
+    for w in run.workers:
+        by_root.setdefault(w.library_root, []).append(w)
+
+    for root, workers in by_root.items():
+        entries = []
+        for w in workers:
+            log_path = os.path.join(storage.shards_dir(root), f"worker_{w.worker_id}.log")
+            diag_path = os.path.join(storage.shards_dir(root), f"worker_{w.worker_id}.diag.log")
+            shard_sql = os.path.join(storage.shards_dir(root), f"shard_{w.worker_id}.sqlite")
+            shard_npy = os.path.join(storage.shards_dir(root), f"shard_{w.worker_id}.npy")
+            tail = ""
+            if os.path.isfile(diag_path):
+                try:
+                    with open(diag_path, "r", encoding="utf-8", errors="replace") as fh:
+                        lines = fh.readlines()
+                    tail = "".join(lines[-20:])
+                except OSError:
+                    pass
+            entries.append(
+                {
+                    "worker_id": w.worker_id,
+                    "pid": w.process.pid,
+                    "exit_code": w.process.returncode,
+                    "state": w.state,
+                    "files_done": w.files_done,
+                    "files_total": w.files_total,
+                    "log_size": (os.path.getsize(log_path) if os.path.isfile(log_path) else 0),
+                    "diag_size": (os.path.getsize(diag_path) if os.path.isfile(diag_path) else 0),
+                    "shard_sqlite_present": os.path.isfile(shard_sql),
+                    "shard_npy_present": os.path.isfile(shard_npy),
+                    "diag_log_tail": tail,
+                }
+            )
+        out_path = os.path.join(storage.shards_dir(root), "run_summary.json")
+        try:
+            with open(out_path, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "library_root": root,
+                        "started_at": run.started_at,
+                        "finished_at": time.time(),
+                        "workers": entries,
+                    },
+                    fh,
+                    indent=2,
+                )
+        except OSError:
+            pass
 
 
 def _shard_blend_paths_from_workers(workers: List[WorkerHandle], library_root: str) -> List[str]:
@@ -432,6 +566,14 @@ def _tick() -> Optional[float]:
         # Final status read
         for w in run.workers:
             _read_worker_status(w)
+
+        # Record exit codes + log/diag-log sizes for each worker so the user
+        # has a single artifact to send back when a worker silently dies.
+        try:
+            _write_run_summary(run)
+        except Exception:
+            pass
+
         try:
             run.summary = _merge_and_finalize(run)
         except Exception as exc:
@@ -486,7 +628,7 @@ def start(on_complete=None) -> Optional[IndexRun]:
                     library_name=plan.name,
                     library_root=plan.root,
                     index_version=storage.INDEX_VERSION,
-                    embedding_model="phase1-stub-deterministic",
+                    embedding_model=_current_model_id(),
                     file_mtimes=new_mtimes,
                     updated_at=time.time(),
                 ),

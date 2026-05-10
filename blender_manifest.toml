@@ -4,7 +4,7 @@ schema_version = "1.0.0"
 # Change the values according to your extension
 id = "semsearch"
 version = "1.0.0"
-name = "Semsearch"
+name = "SemSearch"
 tagline = "Semantic search for marked assets in the Asset Browser"
 maintainer = "Shriyansh Agrawal"
 # Supported types: "add-on", "theme"
@@ -34,15 +34,26 @@ license = [
 # ]
 
 # Optional list of supported platforms. If omitted, the extension will be available in all operating systems.
-# platforms = ["windows-x64", "macos-arm64", "linux-x64"]
 # Other supported platforms: "windows-arm64", "macos-x64"
 
-# Optional: bundle 3rd party Python modules.
-# https://docs.blender.org/manual/en/dev/advanced/extensions/python_wheels.html
-# wheels = [
-#   "./wheels/hexdump-3.3-py3-none-any.whl",
-#   "./wheels/jsmin-3.0.1-py3-none-any.whl",
-# ]
+# `platforms` and `wheels` are managed by `tools/fetch_wheels.py` —
+# do not hand-edit the block below; rerun the script when bumping
+# `onnxruntime` version. End users get the right wheel for their platform
+# automatically when Blender installs the extension (no pip required).
+# semsearch:wheels-begin
+platforms = [
+    "macos-arm64",
+    "macos-x64",
+    "linux-x64",
+    "windows-x64"
+]
+
+wheels = [
+    "./wheels/onnxruntime-1.19.2-cp311-cp311-macosx_11_0_universal2.whl",
+    "./wheels/onnxruntime-1.25.1-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+    "./wheels/onnxruntime-1.25.1-cp311-cp311-win_amd64.whl"
+]
+# semsearch:wheels-end
 
 # Optional: add-ons can list which resources they will require:
 # * files (for access of any filesystem operations)
@@ -65,6 +76,7 @@ license = [
 
 [permissions]
 files = "Read .blend files from configured asset libraries to build the search index"
+network = "Download the text-embedding model used for semantic search"
 
 # Optional: build settings.
 # https://docs.blender.org/manual/en/dev/advanced/extensions/command_line_arguments.html#command-line-args-extension-build

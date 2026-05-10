@@ -3,6 +3,8 @@ import os
 import bpy
 from bpy.types import Panel
 
+from . import models, preferences, preview_cache
+
 
 class ASSETBROWSER_PT_semsearch(Panel):
     bl_space_type = "FILE_BROWSER"
@@ -24,11 +26,13 @@ class ASSETBROWSER_PT_semsearch(Panel):
         if state.is_indexing:
             self._draw_progress(layout, state)
         elif not state.index_built:
-            self._draw_pre_index(layout)
+            self._draw_pre_index(layout, state)
         else:
             self._draw_post_index(layout, state)
 
-    def _draw_pre_index(self, layout):
+    # ------------------------------------------------------------------ states
+
+    def _draw_pre_index(self, layout, state):
         col = layout.column()
         col.label(text="Semantic Asset Search")
         col.separator()
@@ -37,7 +41,51 @@ class ASSETBROWSER_PT_semsearch(Panel):
         wrap.label(text="Builds a searchable index of all assets")
         wrap.label(text="across your configured asset libraries.")
         col.separator()
-        col.operator("semsearch.build_index", icon="VIEWZOOM", text="Build Search Index")
+
+        captioning_on = preferences.is_captioning_enabled()
+        text_ok = models.is_model_present()
+        vision_ok = (not captioning_on) or models.is_vision_model_present()
+
+        if not text_ok:
+            box = col.box()
+            box.label(text="Search model not downloaded.", icon="ERROR")
+            sub = box.column(align=True)
+            sub.scale_y = 0.85
+            sub.label(text=f"~{models.APPROX_TOTAL_MB} MB, one-time download.")
+            if not bpy.app.online_access:
+                sub.label(text="Enable Online Access in System prefs first.", icon="INFO")
+            box.operator(
+                "semsearch.download_model",
+                icon="IMPORT",
+                text="Download Search Model",
+            )
+
+        if captioning_on and not models.is_vision_model_present():
+            vbox = col.box()
+            vbox.label(text="Vision captioning model missing.", icon="ERROR")
+            sub = vbox.column(align=True)
+            sub.scale_y = 0.85
+            sub.label(text=f"~{models.VISION_APPROX_TOTAL_MB} MB, one-time download.")
+            sub.label(text="Captioning is enabled in Add-on preferences.")
+            vbox.operator(
+                "semsearch.download_vision_model",
+                icon="IMPORT",
+                text="Download Vision Model",
+            )
+
+        if text_ok and vision_ok:
+            row = col.row()
+            if captioning_on:
+                row.label(text="Vision captioning ON", icon="OUTLINER_OB_LIGHT")
+            col.operator(
+                "semsearch.build_index", icon="VIEWZOOM", text="Build Search Index"
+            )
+
+        if state.last_run_summary:
+            footer = col.column()
+            footer.scale_y = 0.85
+            footer.active = False
+            footer.label(text=state.last_run_summary)
 
     def _draw_progress(self, layout, state):
         col = layout.column(align=True)
@@ -54,6 +102,15 @@ class ASSETBROWSER_PT_semsearch(Panel):
         col.operator("semsearch.cancel_index", icon="CANCEL", text="Cancel")
 
     def _draw_post_index(self, layout, state):
+        # If onnxruntime/model is gone, don't pretend search works.
+        if not models.is_model_present():
+            warn = layout.box()
+            warn.label(text="Embedding model missing.", icon="ERROR")
+            warn.operator(
+                "semsearch.download_model", icon="IMPORT", text="Download Search Model"
+            )
+            return
+
         layout.prop(state, "query", text="", icon="VIEWZOOM")
 
         if not state.query.strip():
@@ -71,6 +128,8 @@ class ASSETBROWSER_PT_semsearch(Panel):
         layout.separator()
         layout.operator("semsearch.reindex", icon="FILE_REFRESH", text="Re-Index")
 
+    # ----------------------------------------------------------------- card UI
+
     def _draw_card(self, layout, index, result):
         box = layout.box()
 
@@ -83,18 +142,33 @@ class ASSETBROWSER_PT_semsearch(Panel):
         )
         toggle.result_index = index
 
+        # Small thumbnail next to the name. Falls back to a placeholder icon
+        # when the preview PNG isn't on disk (or the addon is reloading).
+        icon_id = preview_cache.get_icon_id(result.library_root, result.preview_hash)
+
         title = header.column(align=True)
         title.scale_y = 0.9
-        name_row = title.row()
-        name_row.label(text=result.name, icon="ASSET_MANAGER")
+        name_row = title.row(align=True)
+        if icon_id:
+            name_row.label(text="", icon_value=icon_id)
+        name_row.label(text=result.name, icon="NONE" if icon_id else "ASSET_MANAGER")
         sub_row = title.row()
         sub_row.active = False
         blend_filename = os.path.basename(result.blend_path) if result.blend_path else ""
-        sub_row.label(text=f"{result.library_name} • {blend_filename}")
+        score_str = f"  ({result.score:.2f})" if result.score else ""
+        sub_row.label(text=f"{result.library_name} • {blend_filename}{score_str}")
 
         if result.is_expanded:
             body = box.column(align=True)
             body.separator()
+
+            # Larger preview at the top of the expanded body.
+            if icon_id:
+                preview_row = body.row()
+                preview_row.alignment = "CENTER"
+                preview_row.template_icon(icon_value=icon_id, scale=6.0)
+                body.separator()
+
             if result.description:
                 body.label(text="Description:")
                 desc = body.column(align=True)

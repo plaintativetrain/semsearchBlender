@@ -11,9 +11,15 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 
-from . import operators, panel, properties
+from . import operators, panel, preferences, preview_cache, properties
 
-_modules = (properties, operators, panel)
+# Order matters:
+#   - preferences must register before any code that calls
+#     `preferences.is_captioning_enabled()` runs (e.g. operators referencing
+#     it during invoke).
+#   - properties registers PropertyGroups that operators and panel refer to.
+#   - preview_cache initialises the bpy.utils.previews collection.
+_modules = (preferences, preview_cache, properties, operators, panel)
 
 
 def register():

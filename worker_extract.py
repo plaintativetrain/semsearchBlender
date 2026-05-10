@@ -228,9 +228,13 @@ def _read_preview_pixels_uint8(preview, width: int, height: int, name: str):
     return None
 
 
-def _capture_preview(db, previews_dir: str) -> str:
-    """Best-effort preview capture. Returns the content-hash filename stem
-    (matching `previews/<hash>.png`) or empty string if unavailable.
+def _capture_preview(db, previews_dir: str):
+    """Best-effort preview capture. Returns a tuple
+    `(digest, pixels_top_down_rgba, width, height)` — `digest` is the content
+    hash matching `previews/<hash>.png`, or `""` on failure; the other
+    fields are populated whenever the digest is non-empty so downstream
+    captioning can reuse the in-memory pixel buffer without re-reading
+    the PNG from disk.
 
     For marked assets the preview is baked into the .blend, but loading the
     asset via `bpy.data.libraries.load(..., assets_only=True)` does NOT pull
@@ -253,7 +257,7 @@ def _capture_preview(db, previews_dir: str) -> str:
         preview = getattr(db, "preview", None)
     if preview is None:
         print(f"[worker] no preview available for {name} (type {type(db).__name__})", flush=True)
-        return ""
+        return "", b"", 0, 0
 
     size = tuple(preview.image_size) if hasattr(preview, "image_size") else (0, 0)
     if tuple(size) == (0, 0):
@@ -266,7 +270,7 @@ def _capture_preview(db, previews_dir: str) -> str:
 
     if tuple(size) == (0, 0):
         print(f"[worker] preview size still (0,0) for {name}; skipping", flush=True)
-        return ""
+        return "", b"", 0, 0
 
     width, height = int(size[0]), int(size[1])
 
@@ -276,7 +280,7 @@ def _capture_preview(db, previews_dir: str) -> str:
     # and is what we want for PNG writing.
     pixels = _read_preview_pixels_uint8(preview, width, height, name)
     if pixels is None:
-        return ""
+        return "", b"", 0, 0
 
     try:
         digest = png_writer.content_hash(pixels)
@@ -287,10 +291,10 @@ def _capture_preview(db, previews_dir: str) -> str:
             with open(tmp, "wb") as fh:
                 fh.write(data)
             os.replace(tmp, out_path)
-        return digest
+        return digest, pixels, width, height
     except Exception as exc:
         print(f"[worker] PNG write failed for {name}: {exc}", flush=True)
-        return ""
+        return "", b"", 0, 0
 
 
 # ---------------------------------------------------------------------------
@@ -340,7 +344,12 @@ def extract_asset(db, ctx: dict) -> dict:
         texture_filenames = _texture_filenames(db)
         socket_names = _socket_names(db)
 
-    preview_hash = _capture_preview(db, previews_dir) if previews_dir else ""
+    if previews_dir:
+        preview_hash, preview_pixels, preview_width, preview_height = _capture_preview(
+            db, previews_dir
+        )
+    else:
+        preview_hash, preview_pixels, preview_width, preview_height = "", b"", 0, 0
 
     return {
         "name": name,
@@ -358,5 +367,11 @@ def extract_asset(db, ctx: dict) -> dict:
         "texture_filenames": texture_filenames,
         "socket_names": socket_names,
         "preview_hash": preview_hash,
-        "visual_caption": "",  # Phase 3
+        # Raw pixels carried through ONLY in-memory inside the worker; never
+        # serialized to SQLite. `worker_main` consumes these for captioning
+        # then drops them before writing the row.
+        "_preview_pixels": preview_pixels,
+        "_preview_width": preview_width,
+        "_preview_height": preview_height,
+        "visual_caption": "",  # populated by worker_main when captioning is on
     }
