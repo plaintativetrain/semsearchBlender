@@ -61,6 +61,10 @@ class SemsearchState(PropertyGroup):
     progress_current: IntProperty(default=0)
     progress_total: IntProperty(default=0)
     last_run_summary: StringProperty(default="")
+    # Phase 4: panel uses this to decide whether to render a "Retry"
+    # affordance after a partially- or fully-failed indexing run. Set by
+    # `operators._on_run_complete` based on the merge-stage summary.
+    last_run_had_failures: BoolProperty(default=False)
     query: StringProperty(
         name="Search",
         description="Type a query to search indexed assets",

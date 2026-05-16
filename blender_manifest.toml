@@ -78,11 +78,22 @@ wheels = [
 files = "Read .blend files from configured asset libraries to build the search index"
 network = "Download the text-embedding model used for semantic search"
 
-# Optional: build settings.
+# Build settings: keep developer artefacts out of the published zip.
 # https://docs.blender.org/manual/en/dev/advanced/extensions/command_line_arguments.html#command-line-args-extension-build
-# [build]
-# paths_exclude_pattern = [
-#   "__pycache__/",
-#   "/.git/",
-#   "/*.zip",
-# ]
+[build]
+paths_exclude_pattern = [
+  "__pycache__/",
+  "/.git/",
+  "/.gitignore",
+  "/.claude/",
+  "/.vscode/",
+  "/.idea/",
+  "/*.zip",
+  "/tools/",
+  "/semantic_asset_search_PRD.md",
+  "/plan-*.md",
+  # Sidecar caches and scratch files that may exist during local testing.
+  "_semindex/",
+  "*.diag.log",
+  "*.spawn.json",
+]

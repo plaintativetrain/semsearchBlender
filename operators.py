@@ -48,7 +48,15 @@ def _on_run_complete(run):
     state = wm.semsearch
     state.is_indexing = False
     state.index_built = _any_index_present()
-    state.last_run_summary = run.summary or ""
+    summary = run.summary or ""
+    state.last_run_summary = summary
+    # Detect partial / total worker failure from the merge summary (see
+    # `index_runner._merge_and_finalize`). The panel uses this to surface
+    # a Retry affordance.
+    lower = summary.lower()
+    state.last_run_had_failures = (
+        "failed" in lower or "all" in lower and "workers" in lower
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -108,6 +116,7 @@ class SEMSEARCH_OT_build_index(Operator):
         state.progress_current = 0
         state.progress_total = 0
         state.last_run_summary = ""
+        state.last_run_had_failures = False
 
         run = index_runner.start(on_complete=_on_run_complete)
         if run is None:

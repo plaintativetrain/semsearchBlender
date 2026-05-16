@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -464,3 +465,82 @@ def cleanup_shards(library_root: str) -> None:
                 os.remove(os.path.join(sd, fname))
             except OSError:
                 pass
+
+
+# ---------------------------------------------------------------------------
+# Shard quarantine (Phase 4 — postmortem on failed merges)
+# ---------------------------------------------------------------------------
+
+
+QUARANTINE_DIRNAME = "quarantine"
+QUARANTINE_KEEP_LAST = 5
+
+
+def quarantine_dir(library_root: str) -> str:
+    return os.path.join(shards_dir(library_root), QUARANTINE_DIRNAME)
+
+
+def quarantine_failed_shard(library_root: str, worker_id: int) -> Optional[str]:
+    """Move a failing shard's sqlite + npy + status JSON into a timestamped
+    quarantine subfolder so the user (or future me) can autopsy what went
+    wrong. Returns the quarantine path, or None if there was nothing to
+    quarantine.
+
+    Diagnostic logs (`worker_<id>.diag.log`) are NOT moved — they're written
+    in append mode and may still be in use by other tooling. The tail of
+    the diag log is already embedded in `run_summary.json` anyway.
+    """
+    sd = shards_dir(library_root)
+    candidates = [
+        f"shard_{worker_id}.sqlite",
+        f"shard_{worker_id}.npy",
+        f"shard_{worker_id}.tmp.sqlite",
+        f"shard_{worker_id}.status.json",
+    ]
+    sources = [
+        os.path.join(sd, name) for name in candidates if os.path.isfile(os.path.join(sd, name))
+    ]
+    if not sources:
+        return None
+
+    qroot = quarantine_dir(library_root)
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    qpath = os.path.join(qroot, f"{ts}_worker_{worker_id}")
+    try:
+        os.makedirs(qpath, exist_ok=True)
+    except OSError:
+        return None
+
+    for src in sources:
+        try:
+            shutil.move(src, os.path.join(qpath, os.path.basename(src)))
+        except OSError:
+            # If shutil.move fails (cross-device, locked, etc.) try copy + unlink.
+            try:
+                shutil.copy2(src, os.path.join(qpath, os.path.basename(src)))
+                os.remove(src)
+            except OSError:
+                pass
+
+    _prune_quarantine(library_root)
+    return qpath
+
+
+def _prune_quarantine(library_root: str) -> None:
+    """Keep only the most recent `QUARANTINE_KEEP_LAST` quarantine entries
+    so a recurring crash can't fill the user's disk."""
+    qroot = quarantine_dir(library_root)
+    if not os.path.isdir(qroot):
+        return
+    try:
+        entries = sorted(
+            (e for e in os.listdir(qroot) if os.path.isdir(os.path.join(qroot, e))),
+            reverse=True,
+        )
+    except OSError:
+        return
+    for stale in entries[QUARANTINE_KEEP_LAST:]:
+        try:
+            shutil.rmtree(os.path.join(qroot, stale), ignore_errors=True)
+        except OSError:
+            pass

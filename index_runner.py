@@ -23,6 +23,69 @@ import bpy
 from . import catalogs, models, preferences, storage
 
 
+def library_health() -> List[dict]:
+    """Per-library status, used by the panel to render banners.
+
+    For each library currently in `Preferences → Filepaths → Asset Libraries`,
+    returns a dict with `status` ∈ {"ok", "unindexed", "moved"} and a
+    human-readable `message`. Libraries that are listed but whose path no
+    longer exists on disk are reported as `"missing"`.
+
+    `"moved"` triggers when the manifest at the current root carries a
+    different `library_root` field — i.e. the user moved the library on
+    disk and updated the path in Preferences. The index data itself is
+    still valid (it travelled with the folder), so this is a soft warning;
+    the next successful run rewrites the recorded root.
+    """
+    out: List[dict] = []
+    for lib in bpy.context.preferences.filepaths.asset_libraries:
+        raw_path = lib.path or ""
+        root = bpy.path.abspath(raw_path) if raw_path else ""
+        if not root:
+            continue
+        if not os.path.isdir(root):
+            out.append(
+                {
+                    "name": lib.name,
+                    "root": root,
+                    "status": "missing",
+                    "message": f"'{lib.name}' path is not a directory.",
+                }
+            )
+            continue
+        manifest = storage.read_manifest(root)
+        if manifest is None:
+            out.append(
+                {
+                    "name": lib.name,
+                    "root": root,
+                    "status": "unindexed",
+                    "message": f"'{lib.name}' is not indexed yet.",
+                }
+            )
+            continue
+        if manifest.library_root and os.path.normpath(
+            manifest.library_root
+        ) != os.path.normpath(root):
+            out.append(
+                {
+                    "name": lib.name,
+                    "root": root,
+                    "status": "moved",
+                    "previous_root": manifest.library_root,
+                    "message": (
+                        f"'{lib.name}' was moved from "
+                        f"{manifest.library_root}; click Re-Index to refresh."
+                    ),
+                }
+            )
+            continue
+        out.append(
+            {"name": lib.name, "root": root, "status": "ok", "message": ""}
+        )
+    return out
+
+
 def _current_model_id() -> str:
     """Embedding-model id stamped into manifests. Toggling captioning
     changes the resulting synthetic doc — and therefore the resulting
@@ -369,6 +432,12 @@ def _merge_and_finalize(run: IndexRun) -> str:
         for w in workers:
             if w.process.returncode != 0 or w.state == "error":
                 failed_worker_ids.append(w.worker_id)
+                # Quarantine whatever partial shard the worker did manage
+                # to write so we have something to autopsy.
+                try:
+                    storage.quarantine_failed_shard(root, w.worker_id)
+                except Exception:
+                    pass
                 continue
             sp = os.path.join(storage.shards_dir(root), f"shard_{w.worker_id}.sqlite")
             np_ = os.path.join(storage.shards_dir(root), f"shard_{w.worker_id}.npy")
@@ -378,6 +447,10 @@ def _merge_and_finalize(run: IndexRun) -> str:
                 npy_paths.append(np_)
             else:
                 failed_worker_ids.append(w.worker_id)
+                try:
+                    storage.quarantine_failed_shard(root, w.worker_id)
+                except Exception:
+                    pass
 
         expected_worker_count = len([w for w in workers if w.files_total > 0])
         all_failed = expected_worker_count > 0 and not sqlite_paths
